@@ -9,10 +9,41 @@
         │     └── NotSupportedException  # Operation not supported by adapter
         ├── MappingException       # Transformer/mapping issues
         ├── ConfigurationException # Config file issues
-        └── StateStoreException    # Sync state persistence errors
+        ├── StateStoreException    # Sync state persistence errors
+        └── TransientCrmException  # Rate limit, quota, outage: aborts the step (implements AbortsSyncStepInterface)
 ```
 
 All SDK exceptions extend `SyncException`, which extends `\RuntimeException`. You can catch `SyncException` to handle all SDK-specific errors.
+
+## TransientCrmException
+
+Thrown by an adapter when a CRM call failed for a reason that is not about the
+record and is expected to clear by itself: a rate or quota limit, a 5xx after the
+adapter's own retries, an outage.
+
+Unlike every other exception from a per-record call, it does not fail the one
+record. It aborts the batch step, so the step's watermark is held and the next run
+retries the window (see the step-level failures in
+[fullSync() Error Handling](#fullsync-error-handling)). The engine checks for the
+`AbortsSyncStepInterface` marker, which `TransientCrmException` implements; an
+adapter's own exception class can implement the marker instead.
+
+```php
+use Daktela\CrmSync\Exception\TransientCrmException;
+
+throw new TransientCrmException(
+    'CRM daily request limit reached',
+    new \DateTimeImmutable('tomorrow', new \DateTimeZone('UTC')), // optional: when it clears
+    $previous,
+);
+```
+
+The message names the retry time when one is given. `getRetryAfter()` returns it.
+
+When to throw it, and when not, is covered in
+[Implementing a CRM Adapter](04-implementing-crm-adapter.md#rate-limits-and-other-transient-failures).
+In short: never for a fault that is about the record, or the step stalls on every
+run for as long as that record exists.
 
 ## AdapterException
 
@@ -160,8 +191,9 @@ Two failure levels exist and they need different handling:
   again, or a forced full sync runs. Recovering the account and re-running with
   `forceFullSync` is the fix.
 - **step-level** failures — `$results->stepFailures` (entity type => message),
-  a whole step that failed: an adapter fault, a misconfiguration, or every one of
-  its records failing. The step's sync window is deliberately **not** advanced, so
+  a whole step that failed: an adapter fault, a misconfiguration, a
+  [`TransientCrmException`](#transientcrmexception) from any record, or every one
+  of its records failing. The step's sync window is deliberately **not** advanced, so
   nothing edited during the outage falls out of the incremental window.
 - **config faults** — an entity whose own configuration is invalid (an unknown
   `activity_types` value, an unloadable mapping file, an unsupported custom-entity

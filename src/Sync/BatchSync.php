@@ -12,6 +12,7 @@ use Daktela\CrmSync\Adapter\SupportsDealLinkingInterface;
 use Daktela\CrmSync\Adapter\UpsertResult;
 use Daktela\CrmSync\Config\SkipIfExistsMode;
 use Daktela\CrmSync\Config\SyncConfiguration;
+use Daktela\CrmSync\Exception\AbortsSyncStepInterface;
 use Daktela\CrmSync\Exception\AdapterException;
 use Daktela\CrmSync\Exception\ConfigurationException;
 use Daktela\CrmSync\Exception\MappingException;
@@ -572,6 +573,12 @@ final class BatchSync
             }
 
             return $record;
+        } catch (AbortsSyncStepInterface $e) {
+            // Not a Failed record: the fault is not about this record, and a
+            // partial failure would advance the watermark past it. Also covers a
+            // throw from a relation lookup (ensureMappingRelations), which runs
+            // in this try. See AbortsSyncStepInterface.
+            throw $e;
         } catch (\Throwable $e) {
             $this->logger->error('Failed to sync {type} {id}: {error}', [
                 'type' => $entityType,
@@ -694,12 +701,15 @@ final class BatchSync
                 targetId: $result->getId(),
                 status: SyncStatus::Updated,
             );
-        } catch (ConfigurationException $e) {
-            // Deliberately NOT turned into a Failed record. The mapping is wrong
-            // for every activity, so failing one at a time would make a mixed
-            // batch a PARTIAL failure — and saveState() advances the watermark on
-            // partial failure, putting the refused records outside every future
-            // window. Aborting the step holds the watermark instead.
+        } catch (ConfigurationException | AbortsSyncStepInterface $e) {
+            // Deliberately NOT turned into a Failed record. A ConfigurationException
+            // means the mapping is wrong for every activity; an
+            // AbortsSyncStepInterface means the CRM refused for a reason that is
+            // not about this activity (a rate limit, a quota, an outage). Either
+            // way, failing one at a time would make a mixed batch a PARTIAL
+            // failure — and saveState() advances the watermark on partial
+            // failure, putting the refused records outside every future window.
+            // Aborting the step holds the watermark instead.
             throw $e;
         } catch (\Throwable $e) {
             $this->logger->error('Failed to sync activity {id}: {error}', [
@@ -1006,6 +1016,10 @@ final class BatchSync
                 targetId: $upsertResult->entity->getId(),
                 status: $status,
             );
+        } catch (AbortsSyncStepInterface $e) {
+            // Same rule as syncEntityToCc(): aborts the account step, which
+            // holds the watermark the auto-created contacts share.
+            throw $e;
         } catch (\Throwable $e) {
             $this->logger->error('Failed to auto-create contact from account {id}: {error}', [
                 'id' => $account->getId(),

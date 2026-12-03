@@ -205,7 +205,7 @@ $engine = new SyncEngine(
 
 **When state is saved:**
 
-State is saved after all batches for an entity type have been processed, unless *every* record failed — that is the only case in which the timestamp is withheld and the next run re-covers the same window. A **partial** failure still advances the timestamp, so individually failed records fall outside the next incremental window until their source timestamp changes again or a forced full sync runs; watch `SyncResult` for them if you need to re-drive them. See the [Production Deployment](09-production-deployment.md) guide for details on safety guarantees.
+State is saved after all batches for an entity type have been processed. It is withheld, and the next run re-covers the same window, in two cases: when *every* record failed, and when the step was aborted (an adapter fault while reading, a `ConfigurationException` on the activity export, or a [`TransientCrmException`](07-error-handling.md#transientcrmexception) from any record). A **partial** failure still advances the timestamp, so individually failed records fall outside the next incremental window until their source timestamp changes again or a forced full sync runs; watch `SyncResult` for them if you need to re-drive them. See the [Production Deployment](09-production-deployment.md) guide for details on safety guarantees.
 
 ### Implementing your own state store
 

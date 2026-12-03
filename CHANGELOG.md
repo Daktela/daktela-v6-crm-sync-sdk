@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`TransientCrmException` and the `AbortsSyncStepInterface` marker.** An
+  adapter can now say that a CRM call failed for a reason that is not about the
+  record: a rate or quota limit, a 5xx after its own retries, an outage.
+
+  Until now, every exception from a per-record call failed that one record. When
+  other records in the batch succeeded, the step's watermark advanced past the
+  failed one, and since it had not changed at the source, no later window offered
+  it again. A daily quota running out halfway through an activity export lost
+  every activity after that point.
+
+  A marked exception aborts the step instead. In `fullSync()` the step is reported
+  in `stepFailures`, its watermark is held, and the other steps still run. The
+  single-step methods let it propagate. The webhook path is unchanged: there it
+  is a Failed record, since that path keeps no watermark.
+
+  An adapter that worked around this by throwing a `ConfigurationException`
+  subclass (which aborts only the activity export step) can switch to the
+  marker, which every batch step honours.
+
+  **No behaviour change for existing adapters.** Only exceptions that implement
+  the new interface are affected, and `ConfigurationException` does not
+  implement it. See
+  [Implementing a CRM Adapter](docs/04-implementing-crm-adapter.md#rate-limits-and-other-transient-failures)
+  for when to throw it, and when not.
+
 ## 1.2.0
 
 Activity export is the focus of this release: it exports the activity types it
