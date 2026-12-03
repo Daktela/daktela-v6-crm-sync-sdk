@@ -439,17 +439,26 @@ records and aborts at the same point. The step then fails on every run with the
 same reason, and the window keeps growing. Before this exception existed, the
 same situation exported the first part and silently lost the rest.
 
-To recover, do one of these:
+The stall can hit any batch step. For the activity export, recover in one of
+these ways:
 
 - Raise the CRM quota for long enough to clear the backlog.
 - Make the writes cheaper. Re-writing an unchanged record should cost as few
   requests as possible.
-- Skip the backlog deliberately. With `initial_sync: now`, `resetState('activity')`
-  re-seeds the export window to the current time on the next run, and nothing
-  older is exported.
+- Skip the backlog deliberately. Make sure the activity entity has
+  `initial_sync: now` set explicitly, then call `resetState('activity')`. The next
+  run re-seeds the export window to the current time, and nothing older is
+  exported. Without `initial_sync: now`, the same reset makes the next run export
+  the **entire** activity history.
 
 Do not use `fullSync(forceFullSync: true)` here. It ignores the watermark and
-makes the window larger.
+makes the window larger. The recipes above are for the activity export only: on
+an import step (contacts, accounts, custom entities), `resetState()` re-reads
+everything from the CRM, which costs more requests, not fewer.
+
+Because the engine sees through wrapping, an adapter cannot wrap a marked
+exception to fail just that one record. Throw an exception without the marker
+(and without it as `previous`) when that is what you want.
 
 ### Deriving a Value From Two Daktela Fields
 

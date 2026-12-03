@@ -26,7 +26,9 @@ use Daktela\CrmSync\Mapping\Transformer\TransformerRegistry;
 use Daktela\CrmSync\Sync\BatchSync;
 use Daktela\CrmSync\Sync\Result\SyncStatus;
 use Daktela\CrmSync\Sync\SyncDirection;
+use Daktela\CrmSync\Tests\Support\CapturingLogger;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 
 /**
@@ -103,12 +105,21 @@ final class BatchSyncTransientFailureTest extends TestCase
             AdapterException::createFailed('activity', $transient, $transient->getMessage()),
         );
 
+        $logger = new CapturingLogger();
+
         try {
-            $this->batchSync($ccAdapter, $crmAdapter, $this->activityConfig())->syncActivities([ActivityType::Call]);
+            $this->batchSync($ccAdapter, $crmAdapter, $this->activityConfig(), $logger)->syncActivities([ActivityType::Call]);
             self::fail('a wrapped transient failure must abort the batch');
         } catch (TransientCrmException $e) {
             self::assertSame($transient, $e);
         }
+
+        // The rethrown exception has lost the wrapper and names no record, so
+        // the record the step stopped at is logged.
+        self::assertSame(
+            ['Aborting the activity step at record call-1: Failed to create activity: daily request limit reached'],
+            $logger->messagesAt('warning'),
+        );
     }
 
     public function testAConfigurationExceptionOnImportStillFailsOnlyTheRecord(): void
@@ -280,13 +291,14 @@ final class BatchSyncTransientFailureTest extends TestCase
         ContactCentreAdapterInterface $ccAdapter,
         CrmAdapterInterface $crmAdapter,
         SyncConfiguration $config,
+        ?LoggerInterface $logger = null,
     ): BatchSync {
         return new BatchSync(
             $ccAdapter,
             $crmAdapter,
             new FieldMapper(TransformerRegistry::withDefaults()),
             $config,
-            new NullLogger(),
+            $logger ?? new NullLogger(),
         );
     }
 
