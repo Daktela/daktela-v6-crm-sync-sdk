@@ -97,7 +97,9 @@ next run reads the same window again. Watch for a step that fails with the same
 transient reason on every run: a backlog that costs more requests than the CRM's
 daily quota never completes this way. See
 [Implementing a CRM Adapter](04-implementing-crm-adapter.md#rate-limits-and-other-transient-failures)
-for how to recover.
+for how to recover the activity export. Read it before calling `resetState()`:
+without `initial_sync: now`, resetting the activity export pushes its entire
+history.
 
 **Give the scheduled run a timeout.** The SDK trusts an adapter's pagination: a
 fresh page token means "there is more", however many record-less pages precede

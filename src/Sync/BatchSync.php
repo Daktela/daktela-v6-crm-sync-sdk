@@ -578,10 +578,7 @@ final class BatchSync
             // partial failure would advance the watermark past it. Also covers a
             // throw from a relation lookup (ensureMappingRelations), which runs
             // in this try. See AbortsSyncStepInterface.
-            $abort = self::stepAbortIn($e);
-            if ($abort !== null) {
-                throw $abort;
-            }
+            $this->abortStepIfMarked($e, $entityType, $entity->getId());
 
             $this->logger->error('Failed to sync {type} {id}: {error}', [
                 'type' => $entityType,
@@ -714,10 +711,7 @@ final class BatchSync
         } catch (\Throwable $e) {
             // The same reasoning for a fault that is not about this activity (a
             // rate limit, a quota, an outage). See AbortsSyncStepInterface.
-            $abort = self::stepAbortIn($e);
-            if ($abort !== null) {
-                throw $abort;
-            }
+            $this->abortStepIfMarked($e, 'activity', $activity->getId());
 
             $this->logger->error('Failed to sync activity {id}: {error}', [
                 'id' => $activity->getId(),
@@ -750,6 +744,29 @@ final class BatchSync
             ),
             default => throw new \LogicException("Unsupported entity type: {$entityType}"),
         };
+    }
+
+    /**
+     * Rethrows the step-aborting exception in $e's chain, if there is one.
+     *
+     * Logs the record the step stopped at first: what propagates is the marked
+     * exception, which may be the inner one, without the adapter's wrapper
+     * message or any record id.
+     */
+    private function abortStepIfMarked(\Throwable $e, string $entityType, ?string $recordId): void
+    {
+        $abort = self::stepAbortIn($e);
+        if ($abort === null) {
+            return;
+        }
+
+        $this->logger->warning('Aborting the {type} step at record {id}: {error}', [
+            'type' => $entityType,
+            'id' => $recordId,
+            'error' => $e->getMessage(),
+        ]);
+
+        throw $abort;
     }
 
     /**
@@ -1051,10 +1068,7 @@ final class BatchSync
         } catch (\Throwable $e) {
             // Same rule as syncEntityToCc(): aborts the account step, which
             // holds the watermark the auto-created contacts share.
-            $abort = self::stepAbortIn($e);
-            if ($abort !== null) {
-                throw $abort;
-            }
+            $this->abortStepIfMarked($e, 'account', $account->getId());
 
             $this->logger->error('Failed to auto-create contact from account {id}: {error}', [
                 'id' => $account->getId(),
