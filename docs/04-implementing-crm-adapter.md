@@ -318,7 +318,7 @@ When activity sync is configured for a read-only adapter, the sync engine will c
 3. **Use generators for iteration** — `iterateContacts()` and `iterateAccounts()` should use `yield` for memory efficiency with large datasets
 4. **Support incremental sync** — When `$since` is provided, filter to only return records modified after that timestamp. When `null`, return all records (full sync).
 5. **Entity IDs are strings** — Map your CRM's native ID type to string
-6. **Throw `AdapterException`** for failures — The sync engine catches these per-record
+6. **Throw `AdapterException`** for failures — The sync engine catches these per-record. For a failure that is not about the record (a rate limit, a quota, an outage), throw `TransientCrmException` instead; see [Rate Limits and Other Transient Failures](#rate-limits-and-other-transient-failures)
 7. **Throw `NotSupportedException`** for unsupported operations — e.g., activity CRUD on read-only adapters
 8. **Include all fields the mapping needs** — Check your YAML mapping to know which CRM fields to include
 
@@ -357,6 +357,66 @@ private function getActivityEndpoint(string $type): string
     };
 }
 ```
+
+### Rate Limits and Other Transient Failures
+
+Any exception from a per-record call (`upsertActivity()`, a relation lookup, the
+Daktela write) fails that one record, and the batch goes on. When other records
+in the batch succeed, the engine still advances the step's watermark (see
+[Error Handling](07-error-handling.md#fullsync-error-handling)). The failed record
+has not changed at the source, so no later incremental window offers it again.
+
+That is right for a fault that is about the record. It is wrong for one that is
+not. If the CRM's daily quota runs out halfway through an activity export, every
+activity after that point fails, the ones before it succeeded, and the watermark
+moves past all of them.
+
+For those faults, throw `TransientCrmException`. The step is aborted instead,
+its watermark is held, and the next run retries the whole window:
+
+```php
+use Daktela\CrmSync\Exception\TransientCrmException;
+use GuzzleHttp\Exception\ClientException;
+
+try {
+    $response = $this->http->post('activities', ['json' => $payload]);
+} catch (ClientException $e) {
+    if ($e->getResponse()->getStatusCode() === 429) {
+        // The second argument is optional: when the CRM says the limit resets,
+        // it is named in the step failure message.
+        throw new TransientCrmException('CRM daily request limit reached', $this->quotaResetsAt($e), $e);
+    }
+
+    throw AdapterException::createFailed('activity', $e);
+}
+```
+
+What happens then:
+
+- In `fullSync()`, the step appears in `FullSyncResult::$stepFailures`, and its
+  watermark does not move. The other steps still run.
+- The single-step methods (`syncActivitiesBatch()` and the others) let the
+  exception propagate.
+- Records written earlier in the aborted run are written again next time. Your
+  upsert must therefore find its own earlier writes; for activities, that is the
+  mapping's `lookup_field`.
+- On the webhook path it is a Failed record like any other exception. That path
+  handles one event and keeps no watermark.
+
+Guidelines:
+
+- **Retry short waits yourself first.** A per-second limit clears in a second or
+  two, and aborting the step for it wastes the rest of the run. Throw
+  `TransientCrmException` when your retries are exhausted, or straight away for a
+  limit that will not clear during the run (a daily quota).
+- **Never for a fault that is about the record.** A validation error or a value
+  the CRM rejects would abort the step on every run, for as long as that record
+  exists, and stall every record behind it. Keep those as `AdapterException`.
+- **An existing exception class can opt in** by implementing
+  `AbortsSyncStepInterface`, which is what the engine actually checks for. Use it
+  when your adapter already catches its own exception hierarchy internally. The
+  same reasoning covers any fault that would fail every record equally, such as
+  rejected credentials.
 
 ### Deriving a Value From Two Daktela Fields
 

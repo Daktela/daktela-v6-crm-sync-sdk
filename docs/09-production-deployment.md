@@ -90,6 +90,11 @@ window. If you need them retried, read the failures off `SyncResult` and
 re-drive them, or run a forced full sync. Do not assume a failed record comes
 back on its own.
 
+The exception is a fault the adapter marks as transient, such as a rate limit
+or a spent quota. A [`TransientCrmException`](07-error-handling.md#transientcrmexception)
+aborts the step instead of failing the record, so the timestamp is held and the
+next run retries the window.
+
 **Give the scheduled run a timeout.** The SDK trusts an adapter's pagination: a
 fresh page token means "there is more", however many record-less pages precede
 it, because a filtered search legitimately scans many. An adapter whose
