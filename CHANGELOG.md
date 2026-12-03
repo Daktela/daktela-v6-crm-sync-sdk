@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
+
+Adapters can now tell the engine that a CRM call failed for a reason that is not
+about the record, so the step is aborted and its watermark held instead of the
+record being skipped for good.
+
+**A v1.2.0 deployment upgrades in place.** Nothing changes until an adapter throws
+the new exception.
 
 ### Added
 
