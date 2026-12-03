@@ -57,7 +57,7 @@ final class SyncEngineTransientFailureTest extends TestCase
         $crmAdapter->method('upsertActivity')->willReturnCallback(
             function (string $lookupField, Activity $activity): Activity {
                 if ($activity->get('external_id') === 'call-2') {
-                    throw new TransientCrmException(
+                    throw TransientCrmException::until(
                         'daily request limit reached',
                         new \DateTimeImmutable('2026-01-02T00:00:00+00:00'),
                     );
@@ -79,6 +79,35 @@ final class SyncEngineTransientFailureTest extends TestCase
         self::assertArrayNotHasKey('contact', $results->stepFailures);
         self::assertSame(1, $results->contact?->getCreatedCount());
         self::assertGreaterThan($before, $store->getLastSyncTime('contact'));
+    }
+
+    public function testASingleStepMethodPropagatesItAndKeepsTheWatermark(): void
+    {
+        $before = new \DateTimeImmutable('2026-01-01T00:00:00+00:00');
+        $store = new FileSyncStateStore($this->stateFile);
+        $store->setLastSyncTime('activity', $before);
+
+        $crmAdapter = $this->createMock(CrmAdapterInterface::class);
+        $crmAdapter->method('upsertActivity')->willReturnCallback(
+            function (string $lookupField, Activity $activity): Activity {
+                if ($activity->get('external_id') === 'call-2') {
+                    throw new TransientCrmException('daily request limit reached');
+                }
+
+                return Activity::fromArray(['id' => 'crm-1']);
+            },
+        );
+
+        $engine = new SyncEngine($this->ccAdapterWith(['call-1', 'call-2']), $crmAdapter, $this->config(), new NullLogger(), null, $store);
+
+        try {
+            $engine->syncActivitiesBatch([ActivityType::Call]);
+            self::fail('the single-step method must let the transient failure propagate');
+        } catch (TransientCrmException) {
+            $this->addToAssertionCount(1);
+        }
+
+        self::assertEquals($before, $store->getLastSyncTime('activity'));
     }
 
     public function testAnOrdinaryActivityFailureIsStillAPerRecordFailure(): void

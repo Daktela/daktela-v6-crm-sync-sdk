@@ -15,6 +15,8 @@ use Daktela\CrmSync\Entity\Activity;
 use Daktela\CrmSync\Entity\ActivityType;
 use Daktela\CrmSync\Entity\Contact;
 use Daktela\CrmSync\Exception\AbortsSyncStepInterface;
+use Daktela\CrmSync\Exception\AdapterException;
+use Daktela\CrmSync\Exception\ConfigurationException;
 use Daktela\CrmSync\Exception\TransientCrmException;
 use Daktela\CrmSync\Mapping\FieldMapper;
 use Daktela\CrmSync\Mapping\FieldMapping;
@@ -84,6 +86,96 @@ final class BatchSyncTransientFailureTest extends TestCase
 
         $this->expectException(AdapterOwnRateLimitException::class);
         $this->batchSync($ccAdapter, $crmAdapter, $this->activityConfig())->syncActivities([ActivityType::Call]);
+    }
+
+    public function testATransientFailureWrappedByTheAdapterStillAbortsTheBatch(): void
+    {
+        // Adapters routinely wrap whatever their HTTP client threw. A marker
+        // raised in the client layer must survive that, or it is a per-record
+        // failure again. The marked exception is what propagates.
+        $transient = new TransientCrmException('daily request limit reached');
+
+        $ccAdapter = $this->createMock(ContactCentreAdapterInterface::class);
+        $ccAdapter->method('iterateActivities')->willReturn($this->gen([$this->activity('call-1')]));
+
+        $crmAdapter = $this->createMock(CrmAdapterInterface::class);
+        $crmAdapter->method('upsertActivity')->willThrowException(
+            AdapterException::createFailed('activity', $transient, $transient->getMessage()),
+        );
+
+        try {
+            $this->batchSync($ccAdapter, $crmAdapter, $this->activityConfig())->syncActivities([ActivityType::Call]);
+            self::fail('a wrapped transient failure must abort the batch');
+        } catch (TransientCrmException $e) {
+            self::assertSame($transient, $e);
+        }
+    }
+
+    public function testAConfigurationExceptionOnImportStillFailsOnlyTheRecord(): void
+    {
+        // ConfigurationException does not carry the marker, so the import paths
+        // treat it exactly as before. Only the activity export aborts on it.
+        $ccAdapter = $this->createMock(ContactCentreAdapterInterface::class);
+        $ccAdapter->method('upsertContact')->willThrowException(new ConfigurationException('bad credentials'));
+
+        $crmAdapter = $this->createMock(CrmAdapterInterface::class);
+        $crmAdapter->method('iterateContacts')->willReturn($this->gen([
+            Contact::fromArray(['id' => 'crm-1', 'full_name' => 'John', 'email' => 'john@test.com']),
+        ]));
+
+        $result = $this->batchSync($ccAdapter, $crmAdapter, $this->contactConfigWithRelation())->syncContacts();
+
+        self::assertSame(1, $result->getFailedCount());
+    }
+
+    public function testATransientFailureWritingAReferencedAccountAbortsAndLeavesNothingBehind(): void
+    {
+        // The relation resolver writes the referenced account through a nested
+        // syncEntityToCc(), under a re-entrancy guard. An abort there must
+        // propagate, and must release the guard and leave no cached failure, so
+        // the next run links the contact normally.
+        $accountWrites = 0;
+        $writtenContacts = [];
+
+        $ccAdapter = $this->createMock(ContactCentreAdapterInterface::class);
+        $ccAdapter->method('upsertAccount')->willReturnCallback(
+            function (string $lookup, Account $account) use (&$accountWrites): UpsertResult {
+                if (++$accountWrites === 1) {
+                    throw new TransientCrmException('Daktela API busy');
+                }
+
+                return new UpsertResult(Account::fromArray(array_merge($account->toArray(), ['id' => 'acme'])), created: true);
+            },
+        );
+        $ccAdapter->method('upsertContact')->willReturnCallback(
+            function (string $lookup, Contact $contact) use (&$writtenContacts): UpsertResult {
+                $writtenContacts[] = $contact->get('account');
+
+                return new UpsertResult(Contact::fromArray(array_merge($contact->toArray(), ['id' => 'cc-1'])), created: true);
+            },
+        );
+
+        $crmAdapter = $this->createMock(CrmAdapterInterface::class);
+        $crmAdapter->method('iterateContacts')->willReturnCallback(fn () => $this->gen([
+            Contact::fromArray(['id' => 'crm-1', 'full_name' => 'John', 'email' => 'john@test.com', 'company_id' => 'acc-1']),
+        ]));
+        $crmAdapter->method('findAccount')->willReturn(
+            Account::fromArray(['id' => 'acc-1', 'company_name' => 'Acme', 'external_id' => 'acme']),
+        );
+
+        $batchSync = $this->batchSync($ccAdapter, $crmAdapter, $this->contactConfigWithRelation());
+
+        try {
+            $batchSync->syncContacts();
+            self::fail('a transient failure writing the referenced account must abort the batch');
+        } catch (TransientCrmException) {
+            self::assertSame([], $writtenContacts);
+        }
+
+        $result = $batchSync->syncContacts();
+
+        self::assertSame(0, $result->getFailedCount());
+        self::assertSame(['acme'], $writtenContacts, 'the next run resolves the relation and links the contact');
     }
 
     public function testAnOrdinaryExceptionStillFailsOnlyThatRecord(): void

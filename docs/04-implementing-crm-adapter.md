@@ -360,9 +360,11 @@ private function getActivityEndpoint(string $type): string
 
 ### Rate Limits and Other Transient Failures
 
-Any exception from a per-record call (`upsertActivity()`, a relation lookup, the
-Daktela write) fails that one record, and the batch goes on. When other records
-in the batch succeed, the engine still advances the step's watermark (see
+An exception from a per-record call (`upsertActivity()`, a relation lookup, the
+Daktela write) normally fails that one record, and the batch goes on. (The one
+exception today is a `ConfigurationException` on the activity export, which
+aborts the step.) When other records in the batch succeed, the engine still
+advances the step's watermark (see
 [Error Handling](07-error-handling.md#fullsync-error-handling)). The failed record
 has not changed at the source, so no later incremental window offers it again.
 
@@ -372,9 +374,10 @@ activity after that point fails, the ones before it succeeded, and the watermark
 moves past all of them.
 
 For those faults, throw `TransientCrmException`. The step is aborted instead,
-its watermark is held, and the next run retries the whole window:
+its watermark is held, and the next run reads the same window again:
 
 ```php
+use Daktela\CrmSync\Exception\AdapterException;
 use Daktela\CrmSync\Exception\TransientCrmException;
 use GuzzleHttp\Exception\ClientException;
 
@@ -382,14 +385,17 @@ try {
     $response = $this->http->post('activities', ['json' => $payload]);
 } catch (ClientException $e) {
     if ($e->getResponse()->getStatusCode() === 429) {
-        // The second argument is optional: when the CRM says the limit resets,
-        // it is named in the step failure message.
-        throw new TransientCrmException('CRM daily request limit reached', $this->quotaResetsAt($e), $e);
+        // until() names the reset time in the step failure message; pass null
+        // when the CRM does not say.
+        throw TransientCrmException::until('CRM daily request limit reached', $this->quotaResetsAt($e), $e);
     }
 
     throw AdapterException::createFailed('activity', $e);
 }
 ```
+
+The constructor has the usual shape, `new TransientCrmException($message, $code,
+$previous)`, with the retry time as an optional fourth argument.
 
 What happens then:
 
@@ -403,12 +409,17 @@ What happens then:
 - On the webhook path it is a Failed record like any other exception. That path
   handles one event and keeps no watermark.
 
+The engine looks for the marker anywhere in the exception's `getPrevious()`
+chain. Throwing it from your HTTP client layer and wrapping it on the way up, as
+in `catch (\Throwable $e) { throw AdapterException::createFailed('activity', $e); }`,
+still aborts the step, and the `TransientCrmException` itself is what propagates.
+
 Guidelines:
 
 - **Retry short waits yourself first.** A per-second limit clears in a second or
   two, and aborting the step for it wastes the rest of the run. Throw
-  `TransientCrmException` when your retries are exhausted, or straight away for a
-  limit that will not clear during the run (a daily quota).
+  `TransientCrmException` when your retries are exhausted, or for a limit that
+  will not clear during the run (a daily quota).
 - **Never for a fault that is about the record.** A validation error or a value
   the CRM rejects would abort the step on every run, for as long as that record
   exists, and stall every record behind it. Keep those as `AdapterException`.
@@ -416,7 +427,29 @@ Guidelines:
   `AbortsSyncStepInterface`, which is what the engine actually checks for. Use it
   when your adapter already catches its own exception hierarchy internally. The
   same reasoning covers any fault that would fail every record equally, such as
-  rejected credentials.
+  rejected credentials. Do not build such a class through a named constructor it
+  inherits from `AdapterException`: those use `new self`, so they return a plain
+  `AdapterException` without the marker.
+
+**A window bigger than the quota never completes.** Progress inside a step is not
+saved, and the Daktela side reads activities in a fixed order. If one window costs
+more CRM requests than a day's quota, which can happen after a long outage or
+with a large backlog, every run spends the quota re-writing the same first
+records and aborts at the same point. The step then fails on every run with the
+same reason, and the window keeps growing. Before this exception existed, the
+same situation exported the first part and silently lost the rest.
+
+To recover, do one of these:
+
+- Raise the CRM quota for long enough to clear the backlog.
+- Make the writes cheaper. Re-writing an unchanged record should cost as few
+  requests as possible.
+- Skip the backlog deliberately. With `initial_sync: now`, `resetState('activity')`
+  re-seeds the export window to the current time on the next run, and nothing
+  older is exported.
+
+Do not use `fullSync(forceFullSync: true)` here. It ignores the watermark and
+makes the window larger.
 
 ### Deriving a Value From Two Daktela Fields
 

@@ -21,29 +21,39 @@ Thrown by an adapter when a CRM call failed for a reason that is not about the
 record and is expected to clear by itself: a rate or quota limit, a 5xx after the
 adapter's own retries, an outage.
 
-Unlike every other exception from a per-record call, it does not fail the one
-record. It aborts the batch step, so the step's watermark is held and the next run
-retries the window (see the step-level failures in
-[fullSync() Error Handling](#fullsync-error-handling)). The engine checks for the
-`AbortsSyncStepInterface` marker, which `TransientCrmException` implements; an
+Most exceptions from a per-record call fail that one record (a
+`ConfigurationException` on the activity export is the other exception to that).
+This one does not. It aborts the batch step, so the step's watermark is held and
+the next run reads the same window again (see the step-level failures in
+[fullSync() Error Handling](#fullsync-error-handling)).
+
+The engine checks for the `AbortsSyncStepInterface` marker, which
+`TransientCrmException` implements, anywhere in the exception's `getPrevious()`
+chain. So it still works when an adapter wraps it in an `AdapterException`. An
 adapter's own exception class can implement the marker instead.
 
 ```php
 use Daktela\CrmSync\Exception\TransientCrmException;
 
-throw new TransientCrmException(
+// The usual (message, code, previous) constructor, with an optional retry time:
+throw new TransientCrmException('CRM unavailable after 3 retries', 0, $previous);
+
+// until() also names the retry time in the message:
+throw TransientCrmException::until(
     'CRM daily request limit reached',
-    new \DateTimeImmutable('tomorrow', new \DateTimeZone('UTC')), // optional: when it clears
+    new \DateTimeImmutable('tomorrow', new \DateTimeZone('UTC')), // or null if unknown
     $previous,
 );
 ```
 
-The message names the retry time when one is given. `getRetryAfter()` returns it.
+`getRetryAfter()` returns the retry time. The engine does not schedule anything
+from it.
 
 When to throw it, and when not, is covered in
 [Implementing a CRM Adapter](04-implementing-crm-adapter.md#rate-limits-and-other-transient-failures).
 In short: never for a fault that is about the record, or the step stalls on every
-run for as long as that record exists.
+run for as long as that record exists. A window that costs more requests than a
+day's quota also stalls; the same section explains how to recover.
 
 ## AdapterException
 
@@ -131,7 +141,7 @@ Common causes:
 
 ## Per-Record Error Handling
 
-The sync engine does **not** throw on individual record failures. Instead, failures are captured in `SyncResult` and processing continues with the next record:
+The sync engine does **not** throw on individual record failures. Instead, failures are captured in `SyncResult` and processing continues with the next record. Two kinds of exception are not record failures and abort the step instead: a [`TransientCrmException`](#transientcrmexception) (or anything else carrying `AbortsSyncStepInterface`), and a `ConfigurationException` on the activity export. `fullSync()` reports them as step failures; the single-step methods such as `syncContactsBatch()` below let them propagate.
 
 ```php
 $result = $engine->syncContactsBatch();
