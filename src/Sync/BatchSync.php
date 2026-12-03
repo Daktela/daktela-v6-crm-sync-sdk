@@ -573,13 +573,16 @@ final class BatchSync
             }
 
             return $record;
-        } catch (AbortsSyncStepInterface $e) {
-            // Not a Failed record: the fault is not about this record, and a
+        } catch (\Throwable $e) {
+            // Not a Failed record when the fault is not about this record: a
             // partial failure would advance the watermark past it. Also covers a
             // throw from a relation lookup (ensureMappingRelations), which runs
             // in this try. See AbortsSyncStepInterface.
-            throw $e;
-        } catch (\Throwable $e) {
+            $abort = self::stepAbortIn($e);
+            if ($abort !== null) {
+                throw $abort;
+            }
+
             $this->logger->error('Failed to sync {type} {id}: {error}', [
                 'type' => $entityType,
                 'id' => $entity->getId(),
@@ -701,17 +704,21 @@ final class BatchSync
                 targetId: $result->getId(),
                 status: SyncStatus::Updated,
             );
-        } catch (ConfigurationException | AbortsSyncStepInterface $e) {
-            // Deliberately NOT turned into a Failed record. A ConfigurationException
-            // means the mapping is wrong for every activity; an
-            // AbortsSyncStepInterface means the CRM refused for a reason that is
-            // not about this activity (a rate limit, a quota, an outage). Either
-            // way, failing one at a time would make a mixed batch a PARTIAL
-            // failure — and saveState() advances the watermark on partial
-            // failure, putting the refused records outside every future window.
-            // Aborting the step holds the watermark instead.
+        } catch (ConfigurationException $e) {
+            // Deliberately NOT turned into a Failed record. The mapping is wrong
+            // for every activity, so failing one at a time would make a mixed
+            // batch a PARTIAL failure — and saveState() advances the watermark on
+            // partial failure, putting the refused records outside every future
+            // window. Aborting the step holds the watermark instead.
             throw $e;
         } catch (\Throwable $e) {
+            // The same reasoning for a fault that is not about this activity (a
+            // rate limit, a quota, an outage). See AbortsSyncStepInterface.
+            $abort = self::stepAbortIn($e);
+            if ($abort !== null) {
+                throw $abort;
+            }
+
             $this->logger->error('Failed to sync activity {id}: {error}', [
                 'id' => $activity->getId(),
                 'error' => $e->getMessage(),
@@ -743,6 +750,31 @@ final class BatchSync
             ),
             default => throw new \LogicException("Unsupported entity type: {$entityType}"),
         };
+    }
+
+    /**
+     * The exception in $e's chain that aborts the step, or null.
+     *
+     * The whole getPrevious() chain, not only $e: adapters routinely wrap
+     * whatever their HTTP client threw (`AdapterException::createFailed('activity',
+     * $e)`), and checking the outermost exception alone would turn a transient
+     * fault raised in the client layer back into a per-record failure. No
+     * exception carried the marker before it existed, so walking the chain
+     * changes nothing for an adapter that does not use it.
+     *
+     * The marked exception itself is what propagates, so a caller of a
+     * single-step method can catch AbortsSyncStepInterface (or
+     * TransientCrmException) directly.
+     */
+    private static function stepAbortIn(\Throwable $e): ?AbortsSyncStepInterface
+    {
+        for ($current = $e; $current !== null; $current = $current->getPrevious()) {
+            if ($current instanceof AbortsSyncStepInterface) {
+                return $current;
+            }
+        }
+
+        return null;
     }
 
     private function findCrmEntity(string $entityType, string $id): ?EntityInterface
@@ -1016,11 +1048,14 @@ final class BatchSync
                 targetId: $upsertResult->entity->getId(),
                 status: $status,
             );
-        } catch (AbortsSyncStepInterface $e) {
+        } catch (\Throwable $e) {
             // Same rule as syncEntityToCc(): aborts the account step, which
             // holds the watermark the auto-created contacts share.
-            throw $e;
-        } catch (\Throwable $e) {
+            $abort = self::stepAbortIn($e);
+            if ($abort !== null) {
+                throw $abort;
+            }
+
             $this->logger->error('Failed to auto-create contact from account {id}: {error}', [
                 'id' => $account->getId(),
                 'error' => $e->getMessage(),

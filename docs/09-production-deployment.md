@@ -93,7 +93,11 @@ back on its own.
 The exception is a fault the adapter marks as transient, such as a rate limit
 or a spent quota. A [`TransientCrmException`](07-error-handling.md#transientcrmexception)
 aborts the step instead of failing the record, so the timestamp is held and the
-next run retries the window.
+next run reads the same window again. Watch for a step that fails with the same
+transient reason on every run: a backlog that costs more requests than the CRM's
+daily quota never completes this way. See
+[Implementing a CRM Adapter](04-implementing-crm-adapter.md#rate-limits-and-other-transient-failures)
+for how to recover.
 
 **Give the scheduled run a timeout.** The SDK trusts an adapter's pagination: a
 fresh page token means "there is more", however many record-less pages precede
